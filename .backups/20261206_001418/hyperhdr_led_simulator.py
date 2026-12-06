@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Simulateur de matériel LED pour HyperHDR.
+Reçoit les trames couleurs via UDP (protocoles udpraw ou WLED DRGB)
+et affiche un dégradé fluide en fenêtre ou en plein écran pour X LED.
+"""
+
+import argparse
+import socket
+import threading
+import time
+import pygame
+
+
+class RecepteurUDP:
+    """Serveur d'écoute UDP asynchrone compatible avec HyperHDR."""
+
+    def __init__(self, hote: str, port: int, nb_leds_initial: int, protocole: str):
+        # Paramètres réseau et état initial des LED
+        self.hote = hote
+        self.port = port
+        self.protocole = protocole.lower()
+        self.nb_leds = max(1, nb_leds_initial)
+        self.couleurs = [(15, 20, 35)] * self.nb_leds
+        self.verrou = threading.Lock()
+        self.actif = False
+        self.thread = None
+        self.sock = None
+
+        # Statistiques de réception en temps réel
+        self.fps_reception = 0.0
+        self.derniere_trame = 0.0
+        self._compteur_trames = 0
+        self._debut_chrono = time.monotonic()
+
+    def demarrer(self):
+        """Initialise le socket UDP et lance le thread d'écoute."""
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((self.hote, self.port))
+        self.sock.settimeout(0.5)
+
+        self.actif = True
+        self.thread = threading.Thread(target=self._boucle_ecoute, daemon=True)
+        self.thread.start()
+
+    def arreter(self):
+        """Arrête proprement le thread d'écoute et ferme le socket."""
+        self.actif = False
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=1.0)
+        if self.sock:
+            self.sock.close()
+
+    def _decoder_paquet(self, donnees: bytes):
+        """Extrait la liste des tuples (R, G, B) selon le protocole configuré."""
+        charge_utile = donnees
+
+        # Gestion de l'en-tête WLED UDP Realtime (2 octets : [protocole, timeout])
+        if self.protocole == "wled" and len(donnees) >= 5:
+            type_paquet = donnees[0]
+            # Mode DRGB (2) : 2 octets d'en-tête suivis de R, G, B par LED
+            if type_paquet == 2:
+                charge_utile = donnees[2:]
+            # Mode DNRGB (4) : 4 octets d'en-tête suivis de R, G, B
+            elif type_paquet == 4 and len(donnees) >= 7:
+                charge_utile = donnees[4:]
+
+        # Chaque LED occupe exactement 3 octets (Rouge, Vert, Bleu)
+        nb_leds_paquet = len(charge_utile) // 3
+        if nb_leds_paquet <= 0:
+            return None
+
+        nouvelles_couleurs = [
+            (
+                charge_utile[i * 3],
+                charge_utile[i * 3 + 1],
+                charge_utile[i * 3 + 2],
+            )
+            for i in range(nb_leds_paquet)
+        ]
+        return nouvelles_couleurs
+
+    def _boucle_ecoute(self):
+        """Boucle principale de réception des paquets UDP."""
+        while self.actif:
+            try:
+                donnees, _ = self.sock.recvfrom(65535)
+                nouvelles_couleurs = self._decoder_paquet(donnees)
+                if nouvelles_couleurs:
+                    with self.verrou:
+                        self.couleurs = nouvelles_couleurs
+                        self.nb_leds = len(nouvelles_couleurs)
+                        self.derniere_trame = time.monotonic()
+
+                    # Calcul du taux de rafraîchissement des paquets reçus
+                    self._compteur_trames += 1
+                    maintenant = time.monotonic()
+                    ecoule = maintenant - self._debut_chrono
+                    if ecoule >= 1.0:
+                        self.fps_reception = self._compteur_trames / ecoule
+                        self._compteur_trames = 0
+                        self._debut_chrono = maintenant
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    def obtenir_etat(self):
+        """Retourne une copie synchronisée des couleurs et métriques."""
+        with self.verrou:
+            connecte = (time.monotonic() - self.derniere_trame) < 2.0 and self.derniere_trame > 0
+            return list(self.couleurs), self.nb_leds, self.fps_reception, connecte
+
+
+def creer_surface_degrade(couleurs: list, lisse: bool) -> pygame.Surface:
+    """
+    Génère une surface contenant les X couleurs.
+    En mode lissé, l'étirement matériel de Pygame produit un dégradé linéaire continu.
+    """
+    nb = max(1, len(couleurs))
+    surface_base = pygame.Surface((nb, 1))
+    for index, couleur in enumerate(couleurs):
+        surface_base.set_at((index, 0), couleur)
+    return surface_base
+
+
+def dessiner_hud(ecran: pygame.Surface, police: pygame.font.Font, infos: dict):
+    """Affiche un bandeau discret avec l'état de connexion et les raccourcis."""
+    statut = "CONNECTÉ" if infos["connecte"] else "EN ATTENTE DE HYPERHDR"
+    couleur_statut = (80, 220, 120) if infos["connecte"] else (240, 180, 60)
+    mode_rendu = "Dégradé lissé" if infos["lisse"] else "Segments LED"
+
+    lignes = [
+        f"Statut : {statut} ({infos['protocole'].upper()} sur {infos['hote']}:{infos['port']})",
+        f"LED détectées : {infos['nb_leds']} | Réception : {infos['fps']:.1f} FPS | Rendu : {mode_rendu}",
+        "Raccourcis : [F11 / F] Plein écran | [G] Dégradé/Segments | [H] Masquer infos | [Échap] Quitter",
+    ]
+
+    marge = 14
+    hauteur_ligne = police.get_height() + 4
+    largeur_boite = max(police.size(ligne)[0] for ligne in lignes) + marge * 2
+    hauteur_boite = hauteur_ligne * len(lignes) + marge * 2
+
+    # Fond semi-transparent pour garantir la lisibilité sur n'importe quelle couleur
+    panneau = pygame.Surface((largeur_boite, hauteur_boite), pygame.SRCALPHA)
+    panneau.fill((10, 12, 18, 185))
+    ecran.blit(panneau, (20, 20))
+
+    for idx, texte in enumerate(lignes):
+        couleur_texte = couleur_statut if idx == 0 else (230, 235, 245)
+        rendu_texte = police.render(texte, True, couleur_texte)
+        ecran.blit(rendu_texte, (20 + marge, 20 + marge + idx * hauteur_ligne))
+
+
+def lancer_interface(recepteur: RecepteurUDP, plein_ecran_initial: bool):
+    """Initialise la fenêtre Pygame et exécute la boucle d'affichage."""
+    pygame.init()
+    pygame.display.set_caption("Simulateur Matériel LED - HyperHDR")
+
+    taille_fenetre = (1280, 720)
+    plein_ecran = plein_ecran_initial
+
+    if plein_ecran:
+        ecran = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+    else:
+        ecran = pygame.display.set_mode(taille_fenetre, pygame.RESIZABLE)
+
+    horloge = pygame.time.Clock()
+    police = pygame.font.SysFont("Consolas,DejaVu Sans Mono,monospace", 16)
+
+    mode_lisse = True
+    afficher_hud = True
+    en_cours = True
+
+    while en_cours:
+        for evenement in pygame.event.get():
+            if evenement.type == pygame.QUIT:
+                en_cours = False
+
+            elif evenement.type == pygame.VIDEORESIZE and not plein_ecran:
+                taille_fenetre = (evenement.w, evenement.h)
+                ecran = pygame.display.set_mode(taille_fenetre, pygame.RESIZABLE)
+
+            elif evenement.type == pygame.KEYDOWN:
+                # Bascule plein écran / fenêtré avec F11, F ou Alt+Entrée
+                if evenement.key in (pygame.K_F11, pygame.K_f) or (
+                    evenement.key == pygame.K_RETURN and (evenement.mod & pygame.KMOD_ALT)
+                ):
+                    plein_ecran = not plein_ecran
+                    if plein_ecran:
+                        ecran = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+                    else:
+                        ecran = pygame.display.set_mode(taille_fenetre, pygame.RESIZABLE)
+
+                # Bascule entre dégradé interpolé et blocs discrets par LED
+                elif evenement.key == pygame.K_g:
+                    mode_lisse = not mode_lisse
+
+                # Affichage ou masquage des informations de diagnostic
+                elif evenement.key == pygame.K_h:
+                    afficher_hud = not afficher_hud
+
+                # Fermeture propre avec Échap
+                elif evenement.key == pygame.K_ESCAPE:
+                    en_cours = False
+
+        couleurs, nb_leds, fps_rx, connecte = recepteur.obtenir_etat()
+        largeur_ecran, hauteur_ecran = ecran.get_size()
+
+        # Création de la texture 1xN puis mise à l'échelle sur tout l'écran
+        surface_leds = creer_surface_degrade(couleurs, mode_lisse)
+        if mode_lisse:
+            surface_etiree = pygame.transform.smoothscale(surface_leds, (largeur_ecran, hauteur_ecran))
+        else:
+            surface_etiree = pygame.transform.scale(surface_leds, (largeur_ecran, hauteur_ecran))
+
+        ecran.blit(surface_etiree, (0, 0))
+
+        if afficher_hud:
+            dessiner_hud(
+                ecran,
+                police,
+                {
+                    "connecte": connecte,
+                    "protocole": recepteur.protocole,
+                    "hote": recepteur.hote,
+                    "port": recepteur.port,
+                    "nb_leds": nb_leds,
+                    "fps": fps_rx,
+                    "lisse": mode_lisse,
+                },
+            )
+
+        pygame.display.flip()
+        horloge.tick(60)
+
+    pygame.quit()
+
+
+def main():
+    """Point d'entrée principal avec analyse des arguments CLI."""
+    analyseur = argparse.ArgumentParser(
+        description="Simulateur de ruban LED en dégradé plein écran pour HyperHDR."
+    )
+    analyseur.add_argument(
+        "--host",
+        default="0.0.0.0",
+        help="Adresse IP d'écoute (défaut : 0.0.0.0)",
+    )
+    analyseur.add_argument(
+        "--port",
+        type=int,
+        default=19446,
+        help="Port UDP d'écoute (défaut : 19446 pour udpraw, 21324 pour wled)",
+    )
+    analyseur.add_argument(
+        "--leds",
+        type=int,
+        default=60,
+        help="Nombre initial de LED avant réception des premières trames (défaut : 60)",
+    )
+    analyseur.add_argument(
+        "--protocol",
+        choices=["udpraw", "wled"],
+        default="udpraw",
+        help="Protocole HyperHDR attendu : 'udpraw' ou 'wled' (défaut : udpraw)",
+    )
+    analyseur.add_argument(
+        "--fullscreen",
+        action="store_true",
+        help="Démarrer directement en mode plein écran",
+    )
+
+    args = analyseur.parse_args()
+
+    recepteur = RecepteurUDP(
+        hote=args.host,
+        port=args.port,
+        nb_leds_initial=args.leds,
+        protocole=args.protocol,
+    )
+
+    try:
+        recepteur.demarrer()
+        print(f"[INFO] Écoute HyperHDR ({args.protocol}) démarrée sur {args.host}:{args.port}")
+        lancer_interface(recepteur, plein_ecran_initial=args.fullscreen)
+    except OSError as erreur:
+        print(f"[ERREUR] Impossible d'ouvrir le port UDP {args.port} : {erreur}")
+    finally:
+        recepteur.arreter()
+        print("[INFO] Simulateur arrêté proprement.")
+
+
+if __name__ == "__main__":
+    main()
